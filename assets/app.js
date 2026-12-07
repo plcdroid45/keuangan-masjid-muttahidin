@@ -129,10 +129,21 @@ async function fetchTx({ from, to, jenis, category, q, limit } = {}) {
   if (to) qy = qy.lte("tanggal", to);
   if (jenis) qy = qy.eq("jenis", jenis);
   if (category) qy = qy.eq("category_id", category);
-  if (q) qy = qy.or(`uraian.ilike.%${q.replace(/[%,()]/g, "")}%,keterangan.ilike.%${q.replace(/[%,()]/g, "")}%`);
-  if (limit) qy = qy.limit(limit);
-  const { data, error } = await qy;
-  if (error) throw error;
+  if (q) qy = qy.or(`uraian.ilike.%${q.replace(/[%,()"\\*]/g, "")}%,keterangan.ilike.%${q.replace(/[%,()"\\*]/g, "")}%`);
+  let data = [];
+  if (limit) {
+    const r = await qy.limit(limit);
+    if (r.error) throw r.error;
+    data = r.data;
+  } else {
+    // server membatasi 1000 baris per permintaan, jadi ambil bertahap
+    for (let off = 0; ; off += 1000) {
+      const r = await qy.range(off, off + 999);
+      if (r.error) throw r.error;
+      data = data.concat(r.data);
+      if (r.data.length < 1000) break;
+    }
+  }
   return data.map((t) => ({ ...t, jumlah: Number(t.jumlah), n_lampiran: t.attachments?.[0]?.count || 0 }));
 }
 
@@ -225,7 +236,7 @@ function renderShell() {
         ${link("akun")}
         <a href="#" id="logout">${ic("out")} Keluar</a>
       </nav>
-      <div class="foot">Sistem Keuangan Masjid v1.0</div>
+      <div class="foot">Sistem Keuangan Masjid v1.1</div>
     </aside>
     <div class="main">
       <header class="topbar">
@@ -249,71 +260,113 @@ async function route() {
   $("#pageTitle").textContent = r.title;
   document.title = `${r.title} · Keuangan ${S.settings?.nama_masjid || "Masjid"}`;
   destroyCharts();
-  const v = $("#view");
+  $$(".modal-bg,.lightbox").forEach((el) => el.remove()); // tutup jendela yang masih terbuka saat pindah halaman
+  S.renderToken = (S.renderToken || 0) + 1;
+  const v = document.createElement("div");
   v.innerHTML = `<div class="spinner"></div>`;
+  $("#view").replaceChildren(v);
+  window.scrollTo(0, 0);
   try { await r.render(v, new URLSearchParams(qs || "")); }
   catch (e) { console.error(e); v.innerHTML = `<div class="alert err">Terjadi kesalahan: ${esc(errMsg(e))}</div>`; }
 }
 
 // ---------- Dashboard ----------
-async function viewDashboard(v) {
-  const now = new Date(), y = now.getFullYear(), m = now.getMonth() + 1;
-  const from12 = iso(new Date(y, m - 12, 1));
-  const tomorrow = iso(new Date(y, now.getMonth(), now.getDate() + 1));
-  const [saldo, txs, recent] = await Promise.all([
-    saldoSebelum(tomorrow),
-    fetchTx({ from: from12, to: monthEnd(y, m) }),
-    fetchTx({ limit: 8 }),
+const COL_IN = "#0e8a6a", COL_OUT = "#e08a1e"; // tervalidasi aman untuk buta warna
+const pct = (a, b) => (b ? ((a - b) / b) * 100 : null);
+function deltaHtml(cur, prev, goodWhenUp, prevLabel) {
+  const p = pct(cur, prev);
+  if (p === null) return `<span class="small muted">${prevLabel}: ${rp(prev)}</span>`;
+  const up = p >= 0, good = up === goodWhenUp;
+  return `<span class="delta ${good ? "good" : "bad"}">${up ? "▲" : "▼"} ${Math.abs(p).toFixed(0)}%</span> <span class="small muted">vs ${prevLabel}: ${rp(prev)}</span>`;
+}
+function catBars(list, total, color) {
+  if (!list.length) return `<div class="empty" style="padding:24px">Belum ada data bulan ini</div>`;
+  return list.map((c) => {
+    const w = total ? Math.max(2, (c.jumlah / total) * 100) : 0;
+    return `<div class="cbar"><div class="cbar-top"><span>${esc(c.nama)} <span class="muted small">· ${c.n}×</span></span><b>${rp(c.jumlah)}</b></div>
+      <div class="cbar-track"><div class="cbar-fill" style="width:${w}%;background:${color}"></div></div>
+      <div class="small muted">${total ? ((c.jumlah / total) * 100).toFixed(1) : 0}% dari total</div></div>`;
+  }).join("");
+}
+async function viewDashboard(v, qs) {
+  const token = S.renderToken;
+  const now = new Date();
+  const y = Number(qs.get("y")) || now.getFullYear(), m = Number(qs.get("m")) || now.getMonth() + 1;
+  const isNow = y === now.getFullYear() && m === now.getMonth() + 1;
+  const [dashRes, recent] = await Promise.all([
+    sb.rpc("dashboard_data", { p_year: y, p_month: m }),
+    fetchTx({ from: monthStart(y, m), to: monthEnd(y, m), limit: 8 }),
   ]);
-  const thisM = txs.filter((t) => t.tanggal >= monthStart(y, m));
-  const inM = thisM.filter((t) => t.jenis === "masuk").reduce((a, t) => a + t.jumlah, 0);
-  const outM = thisM.filter((t) => t.jenis === "keluar").reduce((a, t) => a + t.jumlah, 0);
+  if (dashRes.error) throw dashRes.error;
+  if (token !== S.renderToken) return; // pengguna sudah pindah halaman
+  const D = dashRes.data;
+  const startKey = (S.settings?.tanggal_saldo_awal || "2000-01").slice(0, 7);
+  const series = D.series.map((r) => ({ ...r, masuk: +r.masuk, keluar: +r.keluar, saldo: +r.saldo })).filter((r) => r.m >= startKey);
+  const cur = series[series.length - 1] || { masuk: 0, keluar: 0, n: 0, saldo: 0 };
+  const prev = series[series.length - 2] || { masuk: 0, keluar: 0, saldo: cur.saldo - cur.masuk + cur.keluar };
+  const saldoAwalBulan = cur.saldo - cur.masuk + cur.keluar;
+  const surplus = cur.masuk - cur.keluar;
+  const kIn = D.kategori.filter((c) => c.jenis === "masuk").map((c) => ({ ...c, jumlah: +c.jumlah }));
+  const kOut = D.kategori.filter((c) => c.jenis === "keluar").map((c) => ({ ...c, jumlah: +c.jumlah }));
+  const bln = `${BULAN[m - 1]} ${y}`;
 
   v.innerHTML = `
+  <div class="dash-head">
+    <div class="toolbar">${monthPicker(y, m)}${isNow ? "" : `<a class="btn sm" href="#/dashboard">Bulan ini</a>`}</div>
+    <div class="toolbar">${canAdd() ? `<button class="btn primary sm" id="addIn">${ic("plus", 16)} Pemasukan</button><button class="btn sm" id="addOut">${ic("plus", 16)} Pengeluaran</button>` : ""}
+      <a class="btn sm" href="#/laporan?y=${y}&m=${m}">${ic("report", 16)} Laporan ${BLN3[m - 1]}</a></div>
+  </div>
+  ${canAdd() && D.tanpa_lampiran ? `<div class="alert warn">${ic("clip", 16)}<span>Ada <b>${D.tanpa_lampiran}</b> transaksi di ${bln} yang belum punya lampiran bukti.</span><a href="#/transaksi?from=${monthStart(y, m)}&to=${monthEnd(y, m)}">Lengkapi sekarang →</a></div>` : ""}
   <div class="grid g4" style="margin-bottom:16px">
-    <div class="card stat saldo"><div class="lbl"><span class="ic">${ic("wallet", 16)}</span>Saldo Kas Saat Ini</div><div class="val">${rp(saldo)}</div><div class="small" style="opacity:.75">per ${tglID(today())}</div></div>
-    <div class="card stat"><div class="lbl"><span class="ic g">${ic("down", 16)}</span>Pemasukan ${BULAN[m - 1]}</div><div class="val" style="color:var(--green-700)">${rp(inM)}</div></div>
-    <div class="card stat"><div class="lbl"><span class="ic r">${ic("up", 16)}</span>Pengeluaran ${BULAN[m - 1]}</div><div class="val" style="color:var(--red)">${rp(outM)}</div></div>
-    <div class="card stat"><div class="lbl"><span class="ic y">${ic("hash", 16)}</span>Transaksi ${BULAN[m - 1]}</div><div class="val">${thisM.length}</div><div class="small muted">Selisih bulan ini: ${rp(inM - outM)}</div></div>
+    <div class="card stat saldo"><div class="lbl"><span class="ic">${ic("wallet", 16)}</span>Saldo Kas Saat Ini</div><div class="val">${rp(D.saldo_kini)}</div><div class="small" style="opacity:.8">per ${tglID(today())}</div></div>
+    <div class="card stat"><div class="lbl"><span class="ic g">${ic("down", 16)}</span>Pemasukan ${BLN3[m - 1]}</div><div class="val">${rp(cur.masuk)}</div><div>${deltaHtml(cur.masuk, prev.masuk, true, BLN3[(m + 10) % 12])}</div></div>
+    <div class="card stat"><div class="lbl"><span class="ic y">${ic("up", 16)}</span>Pengeluaran ${BLN3[m - 1]}</div><div class="val">${rp(cur.keluar)}</div><div>${deltaHtml(cur.keluar, prev.keluar, false, BLN3[(m + 10) % 12])}</div></div>
+    <div class="card stat"><div class="lbl"><span class="ic ${surplus >= 0 ? "g" : "y"}">${ic("hash", 16)}</span>${surplus >= 0 ? "Surplus" : "Defisit"} ${BLN3[m - 1]}</div><div class="val">${surplus < 0 ? "− " : ""}${rp(Math.abs(surplus))}</div>
+      <div class="small muted">Awal ${rp(saldoAwalBulan)}<br>Akhir ${rp(cur.saldo)} · ${cur.n} transaksi</div></div>
   </div>
   <div class="grid g2" style="margin-bottom:16px">
-    <div class="card"><div class="hd"><h3>Arus Kas 12 Bulan Terakhir</h3></div><div class="bd"><div style="height:280px"><canvas id="chBar"></canvas></div></div></div>
-    <div class="card"><div class="hd"><h3>Komposisi Pengeluaran (12 bln)</h3></div><div class="bd"><div style="height:280px"><canvas id="chPie"></canvas></div></div></div>
+    <div class="card"><div class="hd"><h3>Pemasukan & Pengeluaran per Bulan</h3><span class="small muted">${series.length} bulan terakhir</span></div><div class="bd"><div style="height:280px"><canvas id="chBar"></canvas></div></div></div>
+    <div class="card"><div class="hd"><h3>Saldo Kas Akhir Bulan</h3></div><div class="bd"><div style="height:280px"><canvas id="chLine"></canvas></div></div></div>
+  </div>
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr));margin-bottom:16px">
+    <div class="card"><div class="hd"><h3>Sumber Pemasukan · ${bln}</h3><b style="color:${COL_IN}">${rp(cur.masuk)}</b></div><div class="bd">${catBars(kIn, cur.masuk, COL_IN)}</div></div>
+    <div class="card"><div class="hd"><h3>Penggunaan Dana · ${bln}</h3><b>${rp(cur.keluar)}</b></div><div class="bd">${catBars(kOut, cur.keluar, COL_OUT)}</div></div>
   </div>
   <div class="card">
-    <div class="hd"><h3>Transaksi Terbaru</h3><div class="toolbar">${canAdd() ? `<button class="btn primary sm" id="addIn">${ic("plus", 16)} Pemasukan</button><button class="btn sm danger" id="addOut">${ic("plus", 16)} Pengeluaran</button>` : ""}<a class="btn sm" href="#/transaksi">Lihat semua</a></div></div>
+    <div class="hd"><h3>Transaksi ${bln}</h3><a class="btn sm" href="#/transaksi?from=${monthStart(y, m)}&to=${monthEnd(y, m)}">Lihat semua (${cur.n})</a></div>
     <div class="tbl-wrap">${txTable(recent, { compact: true })}</div>
-  </div>`;
+  </div>
+  <details class="card no-print" style="margin-top:16px"><summary class="hd" style="cursor:pointer"><h3>Tabel data grafik</h3></summary>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Bulan</th><th class="num">Pemasukan</th><th class="num">Pengeluaran</th><th class="num">Saldo akhir</th></tr></thead><tbody>
+    ${series.map((r) => `<tr><td>${BULAN[+r.m.slice(5) - 1]} ${r.m.slice(0, 4)}</td><td class="num">${rp(r.masuk)}</td><td class="num">${rp(r.keluar)}</td><td class="num">${rp(r.saldo)}</td></tr>`).join("")}</tbody></table></div></details>`;
+
+  const go = () => (location.hash = `#/dashboard?y=${$("#pY").value}&m=${$("#pM").value}`);
+  $("#pY").onchange = go; $("#pM").onchange = go;
   bindTxTable(v, recent, () => route());
   if (canAdd()) { $("#addIn").onclick = () => txForm({ jenis: "masuk" }, () => route()); $("#addOut").onclick = () => txForm({ jenis: "keluar" }, () => route()); }
 
-  // charts
-  const labels = [], dIn = [], dOut = [];
-  for (let i = 11; i >= 0; i--) {
-    const d = new Date(y, m - 1 - i, 1), key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
-    labels.push(`${BLN3[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`);
-    dIn.push(txs.filter((t) => t.jenis === "masuk" && t.tanggal.startsWith(key)).reduce((a, t) => a + t.jumlah, 0));
-    dOut.push(txs.filter((t) => t.jenis === "keluar" && t.tanggal.startsWith(key)).reduce((a, t) => a + t.jumlah, 0));
-  }
-  const tick = { callback: (val) => (val >= 1e6 ? fmt(val / 1e6) + " jt" : fmt(val)) };
+  const labels = series.map((r) => `${BLN3[+r.m.slice(5) - 1]} ${r.m.slice(2, 4)}`);
+  const tick = { callback: (val) => (Math.abs(val) >= 1e6 ? fmt(val / 1e6) + " jt" : fmt(val)) };
+  const grid = { color: "#eef1f4" }, font = { family: "Inter" };
+  Chart.defaults.font.family = "Inter";
+  Chart.defaults.color = "#7b8594";
   S.charts.push(new Chart($("#chBar"), {
     type: "bar",
     data: { labels, datasets: [
-      { label: "Pemasukan", data: dIn, backgroundColor: "#1a7a5c", borderRadius: 4 },
-      { label: "Pengeluaran", data: dOut, backgroundColor: "#d9534f", borderRadius: 4 },
+      { label: "Pemasukan", data: series.map((r) => r.masuk), backgroundColor: COL_IN, borderRadius: 4, borderSkipped: "bottom", maxBarThickness: 28, categoryPercentage: 0.7, barPercentage: 0.9 },
+      { label: "Pengeluaran", data: series.map((r) => r.keluar), backgroundColor: COL_OUT, borderRadius: 4, borderSkipped: "bottom", maxBarThickness: 28, categoryPercentage: 0.7, barPercentage: 0.9 },
     ] },
-    options: { maintainAspectRatio: false, plugins: { tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${rp(c.raw)}` } } }, scales: { y: { ticks: tick, grid: { color: "#eef1f4" } }, x: { grid: { display: false } } } },
+    options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      plugins: { legend: { position: "top", labels: { boxWidth: 12, boxHeight: 12, font } }, tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${rp(c.raw)}` } } },
+      scales: { y: { beginAtZero: true, ticks: tick, grid, border: { display: false } }, x: { grid: { display: false } } } },
   }));
-  const byCat = {};
-  txs.filter((t) => t.jenis === "keluar").forEach((t) => { const k = catName(t.category_id); byCat[k] = (byCat[k] || 0) + t.jumlah; });
-  const ents = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-  if (ents.length) {
-    S.charts.push(new Chart($("#chPie"), {
-      type: "doughnut",
-      data: { labels: ents.map((e) => e[0]), datasets: [{ data: ents.map((e) => e[1]), backgroundColor: ["#0f4c3a", "#c9a227", "#1a7a5c", "#d9534f", "#2563eb", "#7c3aed", "#0891b2", "#ea580c", "#65a30d", "#64748b"] }] },
-      options: { maintainAspectRatio: false, cutout: "62%", plugins: { legend: { position: "bottom", labels: { boxWidth: 12, font: { size: 11 } } }, tooltip: { callbacks: { label: (c) => `${c.label}: ${rp(c.raw)}` } } } },
-    }));
-  } else $("#chPie").parentElement.innerHTML = `<div class="empty">Belum ada pengeluaran</div>`;
+  S.charts.push(new Chart($("#chLine"), {
+    type: "line",
+    data: { labels, datasets: [{ label: "Saldo akhir bulan", data: series.map((r) => r.saldo), borderColor: "#0f4c3a", backgroundColor: "rgba(15,76,58,.08)", fill: true, tension: 0.25, borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, pointBackgroundColor: "#0f4c3a", pointBorderColor: "#fff", pointBorderWidth: 2 }] },
+    options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => ` Saldo: ${rp(c.raw)}` } } },
+      scales: { y: { ticks: tick, grid, border: { display: false } }, x: { grid: { display: false } } } },
+  }));
 }
 
 // ---------- Tabel transaksi (dipakai ulang) ----------
@@ -324,10 +377,10 @@ function txTable(rows, { compact = false } = {}) {
     if (t.jenis === "masuk") tin += t.jumlah; else tout += t.jumlah;
     return `<tr>
       <td style="white-space:nowrap">${tglID(t.tanggal)}</td>
-      <td><span class="badge ${t.jenis}">${t.jenis === "masuk" ? "Masuk" : "Keluar"}</span></td>
+      <td class="hide-sm"><span class="badge ${t.jenis}">${t.jenis === "masuk" ? "Masuk" : "Keluar"}</span></td>
       <td><div style="font-weight:600">${esc(t.uraian)}</div><div class="small muted">${esc(catName(t.category_id))}${t.keterangan ? " · " + esc(t.keterangan) : ""}</div></td>
       <td class="num ${t.jenis === "masuk" ? "amt-in" : "amt-out"}">${t.jenis === "masuk" ? "+" : "−"} ${rp(t.jumlah)}</td>
-      <td>${t.n_lampiran ? `<span class="clip">${ic("clip", 14)} ${t.n_lampiran}</span>` : `<span class="muted small">-</span>`}</td>
+      <td class="hide-sm">${t.n_lampiran ? `<span class="clip">${ic("clip", 14)} ${t.n_lampiran}</span>` : `<span class="muted small">-</span>`}</td>
       ${compact ? "" : `<td class="small muted">${esc(t.pembuat?.full_name || t.pembuat?.username || "-")}</td>`}
       <td><div class="actions">
         <button class="btn icon sm" title="Detail" data-act="view" data-id="${t.id}">${ic("eye", 16)}</button>
@@ -335,7 +388,7 @@ function txTable(rows, { compact = false } = {}) {
         ${canDelete() ? `<button class="btn icon sm danger" title="Hapus" data-act="del" data-id="${t.id}">${ic("trash", 16)}</button>` : ""}
       </div></td></tr>`;
   }).join("");
-  return `<table class="tbl"><thead><tr><th>Tanggal</th><th>Jenis</th><th>Uraian</th><th class="num">Jumlah</th><th>Lampiran</th>${compact ? "" : "<th>Diinput oleh</th>"}<th></th></tr></thead>
+  return `<table class="tbl"><thead><tr><th>Tanggal</th><th class="hide-sm">Jenis</th><th>Uraian</th><th class="num">Jumlah</th><th class="hide-sm">Lampiran</th>${compact ? "" : "<th>Diinput oleh</th>"}<th></th></tr></thead>
     <tbody>${body}</tbody>
     ${compact ? "" : `<tfoot><tr><td colspan="3">Total (${rows.length} transaksi)</td><td class="num"><div class="amt-in">+ ${rp(tin)}</div><div class="amt-out">− ${rp(tout)}</div></td><td colspan="3"></td></tr></tfoot>`}</table>`;
 }
@@ -440,8 +493,9 @@ async function signedUrls(atts) {
   const { data } = await sb.storage.from(C.BUCKET).createSignedUrls(atts.map((a) => a.file_path), 3600);
   const map = {}; (data || []).forEach((d, i) => (map[atts[i].id] = d.signedUrl)); return map;
 }
+const canPreview = (t) => /^image\/(jpeg|png|webp|gif)$/.test(t || "");
 function fileTile(a, url, removable) {
-  const isImg = /^image\//.test(a.mime_type || a.type || "");
+  const isImg = canPreview(a.mime_type || a.type);
   return `<div class="file ${a._new ? "new" : ""}" data-fid="${a.id}">
     <div class="th">${isImg && url ? `<img src="${esc(url)}" alt="">` : `<span style="color:var(--ink-3)">${ic("file", 30)}</span>`}</div>
     <div class="nm" title="${esc(a.file_name || a.name)}">${esc(a.file_name || a.name)}</div>
@@ -456,7 +510,7 @@ async function txForm(t, refresh) {
   let urls = await signedUrls(existing);
   const pending = []; // {id, file, url}
   const removed = [];
-  const minDate = S.settings?.tanggal_saldo_awal ? iso(new Date(new Date(S.settings.tanggal_saldo_awal).getTime() + 864e5)) : "";
+  const minDate = S.settings?.tanggal_saldo_awal ? (([yy, mm, dd]) => iso(new Date(+yy, +mm - 1, +dd + 1)))(S.settings.tanggal_saldo_awal.split("-")) : "";
   const m = modal(`
     <form id="txf">
     <div class="hd"><h3>${isEdit ? "Ubah" : "Tambah"} Transaksi</h3><button type="button" class="btn icon sm" data-close>&times;</button></div>
@@ -505,7 +559,7 @@ async function txForm(t, refresh) {
   const addFiles = (list) => {
     for (const file of list) {
       if (file.size > 10 * 1024 * 1024) { toast(`${file.name} lebih dari 10 MB`, true); continue; }
-      pending.push({ id: "n" + Math.random().toString(36).slice(2), file, url: /^image\//.test(file.type) ? URL.createObjectURL(file) : null });
+      pending.push({ id: "n" + Math.random().toString(36).slice(2), file, url: canPreview(file.type) ? URL.createObjectURL(file) : null });
     }
     drawFiles();
   };
@@ -585,7 +639,7 @@ async function txDetail(t, refresh) {
         ${t.updated_at ? `<dt>Terakhir diubah</dt><dd>${esc(upd.data?.full_name || upd.data?.username || "-")} <span class="muted small">· ${dtID(t.updated_at)}</span></dd>` : ""}
       </dl>
       <h4 style="margin:20px 0 8px">Lampiran (${atts?.length || 0})</h4>
-      ${atts?.length ? `<div class="files">${atts.map((a) => `<a href="${esc(urls[a.id] || "#")}" target="_blank" rel="noopener" data-img="${/^image\//.test(a.mime_type || "") ? "1" : ""}" data-url="${esc(urls[a.id] || "")}" style="color:inherit">${fileTile(a, urls[a.id], false)}</a>`).join("")}</div>` : `<div class="muted">Tidak ada lampiran.</div>`}
+      ${atts?.length ? `<div class="files">${atts.map((a) => `<a href="${esc(urls[a.id] || "#")}" target="_blank" rel="noopener" data-img="${canPreview(a.mime_type) ? "1" : ""}" data-url="${esc(urls[a.id] || "")}" style="color:inherit">${fileTile(a, urls[a.id], false)}</a>`).join("")}</div>` : `<div class="muted">Tidak ada lampiran.</div>`}
     </div>
     <div class="ft">${canEdit(t) ? `<button class="btn" id="dEdit">${ic("edit", 16)} Ubah</button>` : ""}<button class="btn primary" data-close>Tutup</button></div>`, { wide: true });
   $$("a[data-img='1']", m.el).forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); lightbox(a.dataset.url); }));

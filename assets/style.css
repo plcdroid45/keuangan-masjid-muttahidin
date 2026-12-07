@@ -183,3 +183,37 @@ table.tbl{width:100%;border-collapse:collapse}
   .paper .band,.paper th,.paper tr.total td,.paper tr.saldo td{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 }
 .toolbar input[type=checkbox]{min-width:0;width:auto}
+
+/* Dashboard v2 */
+.dash-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.dash-head select{width:auto;min-width:0}
+.alert.warn{background:#fff7e6;color:#8a5a00;border:1px solid #f5d9a6;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.alert.warn a{color:#8a5a00;font-weight:700;text-decoration:underline}
+.delta{font-size:12px;font-weight:700;padding:1px 6px;border-radius:999px}
+.delta.good{background:var(--green-50);color:var(--green-700)}
+.delta.bad{background:#fff1e0;color:#9a5300}
+.stat .val{color:var(--ink)}
+.stat.saldo .val{color:#fff}
+.cbar{margin-bottom:14px}
+.cbar:last-child{margin-bottom:0}
+.cbar-top{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}
+.cbar-track{height:8px;background:#eef1f4;border-radius:999px;overflow:hidden}
+.cbar-fill{height:100%;border-radius:999px}
+details.card summary{list-style:none}
+details.card summary::-webkit-details-marker{display:none}
+details.card:not([open]) summary{border-bottom:0}
+@media (max-width:640px){
+  .stat .val{font-size:20px}
+  .tbl td,.tbl th{padding:9px 10px}
+  .dash-head .toolbar{width:100%}
+  .dash-head .toolbar > *{flex:1}
+}
+@media (max-width:640px){.hide-sm{display:none}}
+@media (max-width:520px){
+  .g4{grid-template-columns:1fr 1fr;gap:10px}
+  .g4 .stat.saldo,.g4 .stat:last-child{grid-column:1/-1}
+  .g4 .stat.saldo .val{font-size:22px}
+  .g4 .stat{padding:14px}
+  .g4 .stat .val{font-size:17px}
+  .g4 .stat .lbl{font-size:12px}
+}
